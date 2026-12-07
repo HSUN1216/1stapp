@@ -3,8 +3,10 @@ package com.example.travelplanner
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Bundle
 import android.text.InputType
 import android.view.View
@@ -14,6 +16,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -23,7 +26,8 @@ class Item(
     var place: String,
     var note: String,
     var cost: Double,
-    var done: Boolean
+    var done: Boolean,
+    var mapUrl: String = ""
 )
 
 class Trip(var name: String, var date: String, val items: MutableList<Item> = mutableListOf())
@@ -37,12 +41,61 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         load()
         showTrips()
+        if (savedInstanceState == null) handleShare(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent != null) {
+            setIntent(intent)
+            handleShare(intent)
+        }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (current >= 0) showTrips() else super.onBackPressed()
     }
+
+    // ---------- 接收 Google 地圖分享 ----------
+
+    private fun handleShare(i: Intent?) {
+        if (i == null || i.action != Intent.ACTION_SEND) return
+        val raw = i.getStringExtra(Intent.EXTRA_TEXT) ?: return
+        i.action = null
+
+        val url = Regex("https?://\\S+").find(raw)?.value ?: ""
+        val name = raw.replace(url, "").lines().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: ""
+
+        if (trips.isEmpty()) {
+            Toast.makeText(this, "請先建立一趟旅程，再從地圖分享地點", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (current in trips.indices) {
+            val ti = current
+            editItem(ti, null, name, url)
+        } else {
+            val names = trips.map { it.name }.toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle("加入哪一趟旅程？")
+                .setItems(names) { _, which ->
+                    showTrip(which)
+                    editItem(which, null, name, url)
+                }
+                .show()
+        }
+    }
+
+    private fun openMap(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (e: Exception) {
+            Toast.makeText(this, "無法開啟地圖", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun searchUrl(q: String): String =
+        "https://www.google.com/maps/search/?api=1&query=" + Uri.encode(q)
 
     // ---------- 資料存取 ----------
 
@@ -61,6 +114,7 @@ class MainActivity : Activity() {
                 io.put("note", i.note)
                 io.put("cost", i.cost)
                 io.put("done", i.done)
+                io.put("map", i.mapUrl)
                 items.put(io)
             }
             o.put("items", items)
@@ -88,7 +142,8 @@ class MainActivity : Activity() {
                             io.getString("place"),
                             io.getString("note"),
                             io.getDouble("cost"),
-                            io.getBoolean("done")
+                            io.getBoolean("done"),
+                            io.optString("map", "")
                         )
                     )
                 }
@@ -120,7 +175,8 @@ class MainActivity : Activity() {
         screen(t.name) {
             val total = t.items.sumOf { it.cost }
             addView(text("${t.date}　總花費：${fmt(total)} 元", 16))
-            addView(button("＋ 新增行程項目") { editItem(idx, null) })
+            addView(button("🗺 開啟 Google 地圖找地點") { openMap("https://www.google.com/maps") })
+            addView(button("＋ 手動新增行程項目") { editItem(idx, null) })
             addView(button("編輯旅程名稱／日期") { editTrip(idx) })
             val days = t.items.map { it.day }.distinct().sorted()
             for (d in days) {
@@ -128,6 +184,7 @@ class MainActivity : Activity() {
                 t.items.filter { it.day == d }.sortedBy { it.time }.forEach { item ->
                     val mark = if (item.done) "✅" else "⬜"
                     var s = "$mark ${item.time}　${item.place}"
+                    if (item.mapUrl.isNotEmpty()) s += "\n📍 已附地圖連結"
                     if (item.cost > 0) s += "\n💰 ${fmt(item.cost)} 元"
                     if (item.note.isNotEmpty()) s += "\n📝 ${item.note}"
                     addView(card(s) { editItem(idx, item) })
@@ -171,11 +228,20 @@ class MainActivity : Activity() {
         b.show()
     }
 
-    private fun editItem(ti: Int, item: Item?) {
+    private fun editItem(ti: Int, item: Item?, preName: String = "", preUrl: String = "") {
         val t = trips[ti]
+        val mapUrl = item?.mapUrl ?: preUrl
         val day = field("第幾天（數字）", (item?.day ?: 1).toString(), true)
         val time = field("時間（例如 09:30）", item?.time ?: "")
-        val place = field("地點／活動", item?.place ?: "")
+        val place = field("地點／活動", item?.place ?: preName)
+        val mapBtn = button("🗺 在 Google 地圖開啟／搜尋") {
+            if (mapUrl.isNotEmpty()) {
+                openMap(mapUrl)
+            } else {
+                val q = place.text.toString().trim()
+                openMap(if (q.isEmpty()) "https://www.google.com/maps" else searchUrl(q))
+            }
+        }
         val cost = field("花費（元）", if (item != null && item.cost > 0) fmt(item.cost) else "", true)
         val note = field("備註／心得記錄", item?.note ?: "")
         val done = CheckBox(this)
@@ -184,14 +250,16 @@ class MainActivity : Activity() {
 
         val b = AlertDialog.Builder(this)
             .setTitle(if (item == null) "新增行程項目" else "編輯行程項目")
-            .setView(form(day, time, place, cost, note, done))
+            .setView(form(day, time, place, mapBtn, cost, note, done))
             .setPositiveButton("儲存") { _, _ ->
                 val p = place.text.toString().trim()
                 if (p.isNotEmpty()) {
                     val d = day.text.toString().toDoubleOrNull()?.toInt() ?: 1
                     val c = cost.text.toString().toDoubleOrNull() ?: 0.0
                     if (item == null) {
-                        t.items.add(Item(d, time.text.toString().trim(), p, note.text.toString().trim(), c, done.isChecked))
+                        t.items.add(
+                            Item(d, time.text.toString().trim(), p, note.text.toString().trim(), c, done.isChecked, mapUrl)
+                        )
                     } else {
                         item.day = d
                         item.time = time.text.toString().trim()
